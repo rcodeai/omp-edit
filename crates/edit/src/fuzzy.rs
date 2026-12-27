@@ -4,8 +4,6 @@
 
 use std::{borrow::Cow, collections::HashMap};
 
-use xutf::{Text, UnitSet, Utf8};
-
 use crate::{
 	error::EditError,
 	text::{
@@ -449,6 +447,19 @@ pub fn similarity(a: &str, b: &str) -> f64 {
 	1.0 - levenshtein_slices(&a_chars, &b_chars) as f64 / max_len as f64
 }
 
+/// Byte offset of UTF-16 code unit `offset` in `text`, rounded down to a
+/// character boundary when inside a surrogate pair and clamped to the end.
+fn utf16_offset(text: &str, offset: usize) -> usize {
+	let mut units = 0;
+	for (index, ch) in text.char_indices() {
+		if offset < units + ch.len_utf16() {
+			return index;
+		}
+		units += ch.len_utf16();
+	}
+	text.len()
+}
+
 fn format_preview_window(lines: &[&str], center_index: usize) -> String {
 	let start = center_index.saturating_sub(OCCURRENCE_PREVIEW_CONTEXT);
 	let end = lines
@@ -459,7 +470,7 @@ fn format_preview_window(lines: &[&str], center_index: usize) -> String {
 		.enumerate()
 		.map(|(offset, line)| {
 			let truncated: Cow<'_, str> = if utf16_len(line) > OCCURRENCE_PREVIEW_MAX_LEN {
-				let end = line.unit_offset::<u16>(OCCURRENCE_PREVIEW_MAX_LEN - 1);
+				let end = utf16_offset(line, OCCURRENCE_PREVIEW_MAX_LEN - 1);
 				let mut text = String::with_capacity(end + '…'.len_utf8());
 				text.push_str(&line[..end]);
 				text.push('…');
@@ -498,14 +509,8 @@ fn find_exact_match_outcome(
 				}
 			}
 		};
-		if content.len() < 64 {
-			for (index, _) in content.match_indices(target) {
-				record(index);
-			}
-		} else {
-			for index in xutf::find_iter::<Utf8>(content.as_bytes(), target.as_bytes()) {
-				record(index);
-			}
+		for (index, _) in content.match_indices(target) {
+			record(index);
 		}
 	}
 	let first_index = first_index?;
@@ -514,7 +519,8 @@ fn find_exact_match_outcome(
 		let mut occurrence_lines = Vec::with_capacity(recorded_indices.len());
 		let mut occurrence_previews = Vec::with_capacity(recorded_indices.len());
 		for index in recorded_indices {
-			let line_number = UnitSet::new(b"\n").count::<Utf8>(&content.as_bytes()[..index]) + 1;
+			let line_number =
+				content[..index].bytes().filter(|&byte| byte == b'\n').count() + 1;
 			occurrence_lines.push(line_number as u32);
 			occurrence_previews.push(format_preview_window(&content_lines, line_number - 1));
 		}
@@ -525,8 +531,11 @@ fn find_exact_match_outcome(
 			..MatchOutcome::default()
 		});
 	}
-	let start_line =
-		UnitSet::new(b"\n").count::<Utf8>(&content.as_bytes()[..first_index]) as u32 + 1;
+	let start_line = content[..first_index]
+		.bytes()
+		.filter(|&byte| byte == b'\n')
+		.count() as u32
+		+ 1;
 	Some(MatchOutcome {
 		matched: Some(FuzzyMatch {
 			actual_text: target.to_owned(),

@@ -11,8 +11,8 @@ use std::{
 };
 
 use serde_json::{Map, Value};
+use unicode_general_category::{GeneralCategory, get_general_category};
 use uuid::Uuid;
-use xutf::{GeneralCategory, Ucd};
 
 /// Notebook decode/encode failure. `Display` is the exact model-facing text.
 #[derive(Debug, thiserror::Error)]
@@ -86,7 +86,8 @@ fn cell_marker_body(body: &str) -> Option<(NotebookCellType, Option<&str>)> {
 
 /// Whether a cell index accepts this decimal digit.
 fn is_cell_index_digit(c: char) -> bool {
-	c.is_ascii_digit() || !c.is_ascii() && c.general_category() == GeneralCategory::DecimalNumber
+	c.is_ascii_digit()
+		|| !c.is_ascii() && get_general_category(c) == GeneralCategory::DecimalNumber
 }
 
 /// Parses exactly two percent signs, followed by a cell-marker body.

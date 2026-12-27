@@ -256,11 +256,7 @@ fn count_lines(source: &str) -> u32 {
 	if source.is_empty() {
 		0
 	} else {
-		let count = if source.len() < 64 {
-			source.lines().count()
-		} else {
-			xutf::lines_str(source, xutf::LineEnds::Lf).count()
-		};
+		let count = source.lines().count();
 		count.max(1).min(u32::MAX as usize) as u32
 	}
 }

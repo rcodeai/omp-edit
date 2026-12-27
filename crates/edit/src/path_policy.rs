@@ -17,9 +17,6 @@ use std::{
 };
 
 use omp_xfs::{FileType, pattern::Glob};
-use xutf::{
-	Utf8, find_ignore_ascii_case_str, find_iter_ignore_ascii_case, rfind_ignore_ascii_case_str,
-};
 
 use crate::{
 	engine::{FileOp, Location, Resolved},
@@ -646,9 +643,60 @@ fn phrase<'a>(mut s: &'a str, words: &[&str]) -> Option<&'a str> {
 	Some(s)
 }
 
+/// Byte offset of the first `needle` match in `haystack`, ignoring ASCII case.
+fn find_ignore_ascii_case_str(haystack: &str, needle: &str) -> Option<usize> {
+	let needle = needle.as_bytes();
+	if needle.is_empty() {
+		return Some(0);
+	}
+	haystack
+		.as_bytes()
+		.windows(needle.len())
+		.position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Byte offset of the last `needle` match in `haystack`, ignoring ASCII case.
+fn rfind_ignore_ascii_case_str(haystack: &str, needle: &str) -> Option<usize> {
+	let needle = needle.as_bytes();
+	if needle.is_empty() {
+		return Some(haystack.len());
+	}
+	haystack
+		.as_bytes()
+		.windows(needle.len())
+		.rposition(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Non-overlapping byte offsets of `needle` in `haystack`, ignoring ASCII case.
+fn find_iter_ignore_ascii_case<'a>(
+	haystack: &'a [u8],
+	needle: &'a [u8],
+) -> impl Iterator<Item = usize> + 'a {
+	let mut offset = 0;
+	std::iter::from_fn(move || {
+		if needle.is_empty() {
+			if offset > haystack.len() {
+				return None;
+			}
+			let at = offset;
+			offset += 1;
+			return Some(at);
+		}
+		while offset + needle.len() <= haystack.len() {
+			let at = offset;
+			offset += 1;
+			if haystack[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+				offset = at + needle.len();
+				return Some(at);
+			}
+		}
+		None
+	})
+}
+
 /// Offsets where `word` starts a word in `text`, ignoring ASCII case.
 fn word_starts<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
-	find_iter_ignore_ascii_case::<Utf8>(text.as_bytes(), word.as_bytes())
+	find_iter_ignore_ascii_case(text.as_bytes(), word.as_bytes())
 		.filter(|&at| starts_word(&text[..at]))
 }
 
@@ -713,7 +761,7 @@ fn tool(rest: &str) -> Option<&str> {
 fn generated_marker(header: &str) -> Option<String> {
 	// Every marker contains this word; most headers do not.
 	find_ignore_ascii_case_str(header, "generated")?;
-	let at_generated = find_iter_ignore_ascii_case::<Utf8>(header.as_bytes(), b"@generated")
+	let at_generated = find_iter_ignore_ascii_case(header.as_bytes(), b"@generated")
 		.find(|&at| ends_word(&header[at + "@generated".len()..]))
 		.map(|at| &header[at..at + "@generated".len()]);
 	at_generated

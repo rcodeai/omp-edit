@@ -326,22 +326,12 @@ pub fn build_changes<'a, T: ?Sized, V>(
 
 /// jsdiff line tokenization over UTF-16 code units.
 pub fn line_tokens_u16(text: &[u16]) -> Vec<&[u16]> {
-	if text.len() < 64 {
-		return text.split_inclusive(|&unit| unit == LF).collect();
-	}
-	xutf::lines::<xutf::Utf16>(text, xutf::LineEnds::Lf)
-		.map(|line| line.with_end())
-		.collect()
+	text.split_inclusive(|&unit| unit == LF).collect()
 }
 
 /// jsdiff line tokenization over UTF-8 text.
 pub fn line_tokens_str(text: &str) -> Vec<&str> {
-	if text.len() < 64 {
-		return text.split_inclusive('\n').collect();
-	}
-	xutf::lines_str(text, xutf::LineEnds::Lf)
-		.map(|line| line.with_end())
-		.collect()
+	text.split_inclusive('\n').collect()
 }
 
 /// Myers runs over pre-split line tokens, so callers that also need the token

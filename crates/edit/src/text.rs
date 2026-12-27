@@ -5,7 +5,7 @@
 //! Ports `packages/hashline/src/normalize.ts` and
 //! `packages/coding-agent/src/edit/normalize.ts`.
 
-use xutf::{IntoUnicodeNormalized, LineEnds, Text};
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 /// Line-ending style of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +96,7 @@ pub fn js_trim_end(text: &str) -> &str {
 
 /// Length in UTF-16 code units — JS `string.length`.
 pub fn utf16_len(text: &str) -> usize {
-	if text.len() < 64 {
-		text.encode_utf16().count()
-	} else {
-		text.transcoded_len::<u16>()
-	}
+	text.encode_utf16().count()
 }
 
 /// Split on `\n` exactly like JS `text.split("\n")` (keeps a trailing empty
@@ -170,20 +166,7 @@ struct IndentProfile<'a> {
 }
 
 fn build_indent_profile(text: &str) -> IndentProfile<'_> {
-	let lines: Vec<&str> = if text.len() < 64 {
-		text.split('\n').collect()
-	} else {
-		let mut lines: Vec<&str> = xutf::lines_str(text, LineEnds::Lf)
-			.map(|line| {
-				let full = line.with_end();
-				full.strip_suffix('\n').unwrap_or(full)
-			})
-			.collect();
-		if text.ends_with('\n') {
-			lines.push("");
-		}
-		lines
-	};
+	let lines: Vec<&str> = text.split('\n').collect();
 	let mut indent_counts = Vec::new();
 	let mut char: Option<char> = None;
 	let mut space_only = true;
@@ -246,8 +229,7 @@ pub fn convert_leading_tabs_to_spaces(text: &str, spaces_per_tab: usize) -> Stri
 		return text.to_owned();
 	}
 	let mut out = String::with_capacity(text.len());
-	for line in xutf::lines_str(text, LineEnds::Lf) {
-		let full = line.with_end();
+	for full in text.split_inclusive('\n') {
 		let content = full.strip_suffix('\n').unwrap_or(full);
 		let trimmed = js_trim_start(content);
 		let leading = get_leading_whitespace(content);
@@ -293,7 +275,10 @@ pub fn normalize_unicode(text: &str) -> String {
 			None => out.push(ch),
 		}
 	}
-	out.into_nfc()
+	if is_nfc(&out) {
+		return out;
+	}
+	out.nfc().collect()
 }
 
 /// Normalize a line for fuzzy comparison: trim, fold quotes/dashes to ASCII,

@@ -43,6 +43,7 @@ use omp_xfs::{
 	walk::{self, Action, WalkError},
 };
 use tokio_util::sync::CancellationToken;
+use unicode_width::UnicodeWidthChar;
 
 use crate::{
 	language::{SupportLang, grammar::LanguageGrammar},
@@ -1376,6 +1377,26 @@ fn has_parse_error(ast: &Ast) -> bool {
 		.any(|node| node.is_error() || node.is_missing())
 }
 
+/// Cell width of `ch` for bounding an error-pattern preview, matching the
+/// previous Unicode 17 table's `width_char(ch).max(1)`. `unicode-width` 0.2.3
+/// follows a later Unicode release and different kitty width rules, so the
+/// ranges where the two disagree are pinned here to keep the preview
+/// truncation identical.
+fn preview_char_width(ch: char) -> usize {
+	match ch {
+		'\u{261d}' | '\u{26f9}' | '\u{270c}'..='\u{270d}'
+		| '\u{302a}'..='\u{302f}' | '\u{3099}'..='\u{309a}' | '\u{3164}'
+		| '\u{16fe4}' | '\u{16ff0}'..='\u{16ff1}' | '\u{1f1e6}'..='\u{1f1ff}'
+		| '\u{1f3cb}'..='\u{1f3cc}' | '\u{1f574}'..='\u{1f575}' | '\u{1f590}' => 2,
+		'\u{17a4}' | '\u{17d8}' | '\u{18cd6}'..='\u{18cda}'
+		| '\u{18d1f}'..='\u{18d20}' | '\u{18e00}'..='\u{19191}'
+		| '\u{191a0}'..='\u{191d2}' | '\u{1b123}'..='\u{1b128}' | '\u{1b168}'
+		| '\u{1f1ae}' | '\u{1f6d9}' | '\u{1f7da}' | '\u{1fa8b}'..='\u{1fa8d}'
+		| '\u{1facc}' | '\u{1fadd}' | '\u{1faeb}' | '\u{1faf9}'..='\u{1fafa}' => 1,
+		_ => UnicodeWidthChar::width(ch).unwrap_or(0).max(1),
+	}
+}
+
 /// The ast-grep CLI's "Pattern contains an ERROR node" warning for a pattern
 /// that compiled although its own parse tree is rooted at an ERROR node. Such
 /// a pattern matches loosely or not at all, so it is reported instead of
@@ -1391,7 +1412,7 @@ fn error_node_warning(pattern: &str, compiled: &Pattern, language: SupportLang) 
 			let char_width = if escaped {
 				ch.escape_unicode().count()
 			} else {
-				xutf::width_char(ch).max(1)
+				preview_char_width(ch)
 			};
 			if width + char_width > 48 {
 				preview.push('…');

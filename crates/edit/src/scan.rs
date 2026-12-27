@@ -9,7 +9,7 @@
 //! let (start, rest) = scan::digits(rest.strip_prefix('-')?)?;
 //! ```
 
-use xutf::{GeneralCategory, Ucd};
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// Splits a non-empty run of ASCII digits off the front of `s`.
 pub(crate) fn digits(s: &str) -> Option<(&str, &str)> {
@@ -36,7 +36,7 @@ pub(crate) fn is_word(c: char) -> bool {
 		|| c == '_'
 		|| !c.is_ascii()
 			&& (matches!(
-				c.general_category(),
+				get_general_category(c),
 				GeneralCategory::UppercaseLetter
 					| GeneralCategory::LowercaseLetter
 					| GeneralCategory::TitlecaseLetter

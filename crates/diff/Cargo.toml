@@ -11,4 +11,3 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-xutf.workspace = true
