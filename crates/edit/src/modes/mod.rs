@@ -8,6 +8,17 @@ pub mod patch;
 pub mod replace;
 pub mod sloppy;
 
+fn uri_candidate(path: &str) -> bool {
+	let bytes = path.as_bytes();
+	if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+		&& matches!(bytes[2], b'/' | b'\\')
+	{
+		return false;
+	}
+	let Some((prefix, rest)) = path.split_once(':') else { return false; };
+	!prefix.contains(['/', '\\']) && rest.starts_with("//")
+}
+
 /// Engine for `mode`. Engines are stateless; policy arrives per call.
 pub fn engine_for(
 	mode: EditMode,

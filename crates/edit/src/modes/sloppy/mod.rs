@@ -18,9 +18,10 @@ use self::{
 };
 use crate::{
 	diff_string::{BlockContextSource, DiffOutput, generate_diff_string},
-	engine::{EditMode, FileOp, Inspection, ModeEngine, PreviewFile, StagedFile},
-	error::EditError,
+	engine::{EditMode, EditUnit, FileOp, Inspection, ModeEngine, PreviewFile, StagedFile},
+	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
+	path_policy::PathPolicy,
 	store::EditStore,
 	stream_json::ArgSnapshot,
 };
@@ -97,6 +98,80 @@ impl ModeEngine for SloppyEngine {
 		EditMode::Sloppy
 	}
 
+	fn plan<'a>(
+		&'a self,
+		args: &ArgSnapshot,
+		_policy: &PathPolicy,
+	) -> Result<Vec<EditUnit<'a>>, EditError> {
+		let input = args.input.as_deref().unwrap_or_default();
+		if let Some(result) = update_patch::parse(input) {
+			let updates = result?;
+			return Ok(updates.into_iter().map(|update| {
+				let path = update.path.clone();
+				EditUnit::new(path, None, move |files, _store| {
+					let resolved = files.resolve(&update.path, false)?;
+					if resolved.display != update.path {
+						return Err(EditError::parse(format!(
+							"Expected a literal file path, not {}.", update.path
+						)));
+					}
+					let read = files.try_read(&resolved)?.ok_or_else(|| {
+						EditError::rejected(
+							Rejection::FileNotFound,
+							format!("File not found: {}", update.path),
+						)
+					})?;
+					Ok(vec![stage_update(&read, update.apply(&read.text)?)?])
+				}).with_unique_target()
+			}).collect());
+		}
+		let sections = split_sloppy_sections(input)?;
+		if sections.is_empty() {
+			return Err(EditError::parse(
+				"Missing file target: start the payload with @@:open relative/path.ts.",
+			));
+		}
+		let multi_file = sections.len() > 1;
+		Ok(sections.into_iter().map(|section| {
+			let path = section.path.clone();
+			EditUnit::new(path, None, move |files, store| {
+				let read = files.read(&section.path).map_err(|error| {
+					if multi_file && !matches!(error, EditError::UnresolvedUrl(_)) {
+						EditError::InFile { path: section.path.clone(), source: Box::new(error) }
+					} else {
+						error
+					}
+				})?;
+				let mut notes = Vec::new();
+				let context = ApplyContext {
+					path: &read.resolved.display,
+					notes: &mut notes,
+					store,
+					canonical: &read.canonical,
+					pass: ApplyPass::Stage,
+				};
+				let applied = if multi_file {
+					apply_section(&read.text, &section.body, context)
+				} else {
+					apply_sloppy(&read.text, &section.body, context)?
+				};
+				let file = match applied {
+					Applied::Changed { text, rejected } => {
+						let mut file = stage_update(&read, text)?;
+						file.after_preview = notes;
+						if let Some(error) = rejected {
+							let message = error.to_string();
+							file.after_preview.push(format!("{PARTIAL_NOTICE}\n{message}"));
+							file.rejection = Some(message);
+						}
+						file
+					},
+					Applied::Unchanged(error) => return Err(error),
+				};
+				Ok(vec![file])
+			})
+		}).collect())
+	}
 	fn preview(
 		&self,
 		args: &ArgSnapshot,

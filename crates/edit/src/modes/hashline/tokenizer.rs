@@ -509,12 +509,14 @@ fn keyword_tail<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
 }
 
 fn parse_hunk_header(line: &str) -> Option<(BlockTarget, bool)> {
-	let line = line.trim();
+	let line = line.trim_start();
 	if let Some(rest) = keyword_tail(line, HL_REM_KEYWORD) {
 		return rest.trim().is_empty().then_some((BlockTarget::Rem, false));
 	}
 	if let Some(rest) = keyword_tail(line, HL_MOVE_KEYWORD) {
-		let dest = unquote_path(rest.trim())?;
+		let raw = rest.trim_start();
+		let raw = if super::super::uri_candidate(raw) { raw } else { raw.trim_end() };
+		let dest = unquote_path(raw)?;
 		return (!dest.is_empty()).then_some((BlockTarget::Move { dest }, false));
 	}
 	if let Some(rest) = keyword_tail(line, HL_PUT_KEYWORD) {

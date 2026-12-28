@@ -280,7 +280,13 @@ fn unquote(path: &str) -> &str {
 		.unwrap_or(path)
 }
 fn normalize_hashline_path(raw: &str, cwd: Option<&Path>) -> String {
-	let cleaned = strip_apply_patch_path_noise(unquote(raw.trim()));
+	let cleaned = strip_apply_patch_path_noise(raw.trim_start());
+	let virtual_uri = super::super::uri_candidate(cleaned);
+	let cleaned = if virtual_uri {
+		unquote(cleaned)
+	} else {
+		strip_apply_patch_path_noise(unquote(raw.trim()))
+	};
 	let path = Path::new(cleaned);
 	let Some(cwd) = cwd else {
 		return cleaned.to_owned();

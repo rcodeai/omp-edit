@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use crate::{error::EditError, files::FileSource, store::EditStore, stream_json::ArgSnapshot};
+use crate::{
+	error::EditError, files::FileSource, path_policy::PathPolicy, store::EditStore,
+	stream_json::ArgSnapshot,
+};
 
 /// The edit variants the tool exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,11 +71,13 @@ impl FileOp {
 	}
 }
 
-/// A resolved local filesystem location.
+/// A resolved filesystem or host-owned opaque location.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Location {
 	/// A filesystem path.
 	Disk(PathBuf),
+	/// Host-owned identity, never interpreted as a filesystem path.
+	Virtual(String),
 }
 
 impl Location {
@@ -80,6 +85,7 @@ impl Location {
 	pub fn as_text(&self) -> Option<&str> {
 		match self {
 			Self::Disk(path) => path.to_str(),
+			Self::Virtual(key) => Some(key),
 		}
 	}
 
@@ -87,6 +93,7 @@ impl Location {
 	pub fn display(&self) -> std::borrow::Cow<'_, str> {
 		match self {
 			Self::Disk(path) => path.to_string_lossy(),
+			Self::Virtual(key) => std::borrow::Cow::Borrowed(key),
 		}
 	}
 
@@ -94,6 +101,7 @@ impl Location {
 	pub(crate) fn writer_path(&self) -> PathBuf {
 		match self {
 			Self::Disk(path) => path.clone(),
+			Self::Virtual(key) => PathBuf::from(key),
 		}
 	}
 
@@ -101,12 +109,14 @@ impl Location {
 	pub fn canonical_key(&self) -> Self {
 		match self {
 			Self::Disk(path) => Self::Disk(crate::path_policy::canonical_key(path)),
+			Self::Virtual(key) => Self::Virtual(key.clone()),
 		}
 	}
 
 	pub(crate) fn capacity(&self) -> usize {
 		match self {
 			Self::Disk(path) => path.capacity(),
+			Self::Virtual(key) => key.capacity(),
 		}
 	}
 
@@ -252,9 +262,92 @@ pub enum FileOpIntent {
 	Move { from: String, to: String },
 }
 
+/// One independently authorized and staged operation in request order.
+pub struct EditUnit<'a> {
+	/// Authored source target, before host resolution.
+	pub path: String,
+	/// Authored destination of a move, when present.
+	pub move_to: Option<String>,
+	/// Every authored destination resolved during staging, in request order.
+	pub destinations: Vec<String>,
+	stage: Box<dyn Fn(&mut dyn FileSource, &EditStore) -> Result<Vec<StagedFile>, EditError> + Send + Sync + 'a>,
+	settle: Option<Box<dyn Fn(&[StagedFile]) + Send + Sync + 'a>>,
+	unique_target: bool,
+}
+
+impl<'a> EditUnit<'a> {
+	pub fn new(
+		path: String,
+		move_to: Option<String>,
+		stage: impl Fn(&mut dyn FileSource, &EditStore) -> Result<Vec<StagedFile>, EditError> + Send + Sync + 'a,
+	) -> Self {
+		let destinations = move_to.iter().cloned().collect();
+		Self { path, move_to, destinations, stage: Box::new(stage), settle: None, unique_target: false }
+	}
+
+	pub(crate) fn with_settlement(mut self, settle: impl Fn(&[StagedFile]) + Send + Sync + 'a) -> Self {
+		self.settle = Some(Box::new(settle));
+		self
+	}
+
+	pub(crate) fn with_unique_target(mut self) -> Self {
+		self.unique_target = true;
+		self
+	}
+
+	/// Whether the plan rejects another unit resolving to this same target.
+	/// The caller must resolve the plan's marked targets before committing and
+	/// reject duplicate identities among them.
+	#[must_use]
+	pub fn requires_unique_target(&self) -> bool {
+		self.unique_target
+	}
+
+	/// Publish state from confirmed writes only, before staging dependent units.
+	pub fn settle(&self, confirmed: &[StagedFile]) {
+		if let Some(settle) = &self.settle {
+			settle(confirmed);
+		}
+	}
+
+	/// Stage against the host's current view after preceding units settle.
+	pub fn stage(
+		&self,
+		files: &mut dyn FileSource,
+		store: &EditStore,
+	) -> Result<Vec<StagedFile>, EditError> {
+		(self.stage)(files, store)
+	}
+}
+
 /// A mode engine: pure functions over an argument snapshot.
 pub trait ModeEngine: Send + Sync {
 	fn mode(&self) -> EditMode;
+
+	/// Plan independently staged operations without accessing file contents.
+	fn plan<'a>(
+		&'a self,
+		args: &ArgSnapshot,
+		_policy: &PathPolicy,
+	) -> Result<Vec<EditUnit<'a>>, EditError> {
+		let inspection = self.inspect(args);
+		let path = inspection.paths.first().cloned().unwrap_or_default();
+		let move_to = inspection.file_ops.iter().rev().find_map(|op| match op {
+			FileOpIntent::Move { to, .. } => Some(to.clone()),
+			FileOpIntent::Delete { .. } => None,
+		});
+		let destinations = if self.mode() == EditMode::Patch {
+			args.edits.iter().filter_map(|entry| entry.rename.clone()).collect()
+		} else {
+			move_to.iter().cloned().collect()
+		};
+		let args = args.clone();
+		let mut unit = EditUnit::new(path, move_to, move |files, store| {
+			self.stage(&args, files, store)
+		});
+		unit.destinations = destinations;
+		Ok(vec![unit])
+	}
 
 	/// Per-file diff previews for a (possibly partial) payload. `streaming`
 	/// is true while arguments are still arriving; engines trim the trailing
@@ -282,4 +375,48 @@ pub trait ModeEngine: Send + Sync {
 
 	/// Static projection of the payload (no file reads).
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection;
+}
+
+#[cfg(test)]
+mod location_tests {
+	use super::Location;
+
+	#[test]
+	fn virtual_identity_is_not_path_normalized() {
+		let location = Location::Virtual("provider:12/dir//../%2F?x#y".into());
+		assert_eq!(location.canonical_key(), location);
+		assert_ne!(location, Location::Virtual("provider:13/dir//../%2F?x#y".into()));
+	}
+}
+
+#[cfg(test)]
+mod planning_tests {
+	use crate::{EditMode, PathPolicy, stream_json::{ArgSnapshot, EditEntry}};
+
+	#[test]
+	fn patch_plan_exposes_every_destination_and_final_move() {
+		let policy = PathPolicy {
+			cwd: ".".into(),
+			home_dir: ".".into(),
+			url_schemes: vec![],
+			url_alias_schemes: vec![],
+			plan_writable_roots: vec![],
+			plan_active: false,
+			block_auto_generated: false,
+		};
+		let args = ArgSnapshot {
+			path: Some("vault://source".into()),
+			edits: vec![
+				EditEntry { op: Some("update".into()), rename: Some("vault://first//x".into()), ..EditEntry::default() },
+				EditEntry { op: Some("update".into()), rename: Some("vault://last/../x".into()), ..EditEntry::default() },
+			],
+			has_edits: true,
+			complete: true,
+			..ArgSnapshot::default()
+		};
+		let engine = crate::modes::engine_for(EditMode::Patch, false, 0.0, false, 100);
+		let units = engine.plan(&args, &policy).unwrap();
+		assert_eq!(units[0].destinations, ["vault://first//x", "vault://last/../x"]);
+		assert_eq!(units[0].move_to.as_deref(), Some("vault://last/../x"));
+	}
 }

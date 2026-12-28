@@ -14,15 +14,30 @@ const BEGIN: &str = "*** Begin Patch";
 const END: &str = "*** End Patch";
 const UPDATE: &str = "*** Update File: ";
 
-pub(super) struct Update<'a> {
-	path: &'a str,
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn virtual_update_path_preserves_trailing_space() {
+		let updates = super::parse("*** Begin Patch\n*** Update File: vault://key  \n@@\n-old\n+new\n*** End Patch").unwrap().unwrap();
+		assert_eq!(updates[0].path, "vault://key  ");
+	}
+
+	#[test]
+	fn drive_update_path_retains_disk_whitespace_validation() {
+		let input = "*** Begin Patch\n*** Update File: C://file  \n@@\n-old\n+new\n*** End Patch";
+		assert!(super::parse(input).unwrap().is_err());
+	}
+}
+
+pub(super) struct Update {
+	pub(super) path: String,
 	/// Complete hunk rows, including their `@@` separators and diff prefixes.
-	rows: Vec<&'a str>,
+	rows: Vec<String>,
 }
 
 /// `None` delegates to sloppy. Dispatch only on the first section's shape:
 /// a later `@@` in a Find or Insert body is not a patch opener.
-pub(super) fn parse(input: &str) -> Option<EditResult<Vec<Update<'_>>>> {
+pub(super) fn parse(input: &str) -> Option<EditResult<Vec<Update>>> {
 	let mut lines = input
 		.lines()
 		.skip_while(|line| line.trim().is_empty())
@@ -49,7 +64,7 @@ pub(super) fn parse(input: &str) -> Option<EditResult<Vec<Update<'_>>>> {
 fn parse_updates<'a>(
 	mut lines: std::iter::Peekable<impl Iterator<Item = &'a str>>,
 	wrapped: bool,
-) -> EditResult<Vec<Update<'a>>> {
+) -> EditResult<Vec<Update>> {
 	let mut updates = Vec::new();
 	loop {
 		let header = match lines.next() {
@@ -62,19 +77,20 @@ fn parse_updates<'a>(
 		}
 		let path = header
 			.strip_prefix(UPDATE)
-			.filter(|path| !path.is_empty() && *path == path.trim())
+			.filter(|path| !path.is_empty() && (*path == path.trim()
+				|| super::super::uri_candidate(path)))
 			.ok_or_else(|| {
 				EditError::parse("Expected an explicit *** Update File: path or a final *** End Patch.")
 			})?;
 		let mut rows = Vec::new();
 		while lines.next_if_eq(&"@@").is_some() {
-			rows.push("@@");
+			rows.push("@@".to_owned());
 			let mut has_old = false;
 			let mut has_change = false;
 			while let Some(row) = lines.next_if(|row| row.starts_with([' ', '-', '+'])) {
 				has_old |= !row.starts_with('+');
 				has_change |= !row.starts_with(' ');
-				rows.push(row);
+				rows.push(row.to_owned());
 			}
 			if !has_old || !has_change {
 				return Err(EditError::parse(format!(
@@ -85,11 +101,11 @@ fn parse_updates<'a>(
 		if rows.is_empty() {
 			return Err(EditError::parse(format!("Expected a complete @@ hunk in {path}.")));
 		}
-		updates.push(Update { path, rows });
+		updates.push(Update { path: path.to_owned(), rows });
 	}
 }
 
-pub(super) fn inspect(input: &str, parsed: EditResult<Vec<Update<'_>>>) -> Inspection {
+pub(super) fn inspect(input: &str, parsed: EditResult<Vec<Update>>) -> Inspection {
 	let mut inspection = Inspection::default();
 	let Ok(updates) = parsed else {
 		// A partially streamed payload may already name more than one file.
@@ -115,13 +131,13 @@ pub(super) fn inspect(input: &str, parsed: EditResult<Vec<Update<'_>>>) -> Inspe
 	inspection
 }
 
-impl Update<'_> {
-	fn apply(&self, text: &str) -> EditResult<String> {
+impl Update {
+	pub(super) fn apply(&self, text: &str) -> EditResult<String> {
 		let lines: Vec<_> = text.split_terminator('\n').collect();
 		let mut after = String::with_capacity(text.len());
 		let mut old = Vec::new();
 		let mut cursor = 0;
-		for hunk in self.rows[1..].split(|row| *row == "@@") {
+		for hunk in self.rows[1..].split(|row| row == "@@") {
 			old.clear();
 			old.extend(
 				hunk
@@ -178,7 +194,7 @@ impl Update<'_> {
 /// In particular, don't ask the host to invent a suffix match for a missing
 /// target. Two authored paths resolving to one file cannot stage two writes.
 pub(super) fn map_files<T>(
-	updates: &[Update<'_>],
+	updates: &[Update],
 	files: &mut dyn FileSource,
 	mut map: impl FnMut(&FileRead, String) -> EditResult<T>,
 ) -> EditResult<Vec<T>> {
@@ -186,7 +202,7 @@ pub(super) fn map_files<T>(
 	updates
 		.iter()
 		.map(|update| {
-			let resolved = files.resolve(update.path, false)?;
+			let resolved = files.resolve(&update.path, false)?;
 			if resolved.display != update.path {
 				return Err(EditError::parse(format!(
 					"Expected a literal file path, not {}.",

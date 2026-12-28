@@ -53,6 +53,8 @@ pub struct Snapshot {
 	/// so lookups hand out snapshots without copying a set that holds one entry
 	/// per displayed line.
 	pub seen_lines: Option<Arc<BTreeSet<u32>>>,
+	/// Whether an empty seen set restricts all lines rather than representing authored content.
+	pub restricted_empty: bool,
 }
 
 /// Clipboard registers threaded through one patch application.
@@ -287,7 +289,7 @@ impl EditStore {
 	/// the current version displayed keep counting as displayed where they keep
 	/// their number and content.
 	pub fn record(&self, path: &Location, text: &str, seen_lines: Option<&[u32]>) -> String {
-		self.record_version(path, text, seen_lines, None)
+		self.record_version(path, text, seen_lines, None, false)
 	}
 
 	/// Record `after`, which an edit wrote over `before`, and return its tag.
@@ -297,7 +299,17 @@ impl EditStore {
 	/// unrestricted one) the edit could anchor anywhere, so every such line
 	/// carries.
 	pub fn record_edit(&self, path: &Location, before: &str, after: &str) -> String {
-		self.record_version(path, after, None, Some(before))
+		self.record_version(path, after, None, Some(before), false)
+	}
+
+	/// Record an edit with a restricted seen set until its output is delivered.
+	pub fn record_bounded_edit(&self, path: &Location, before: &str, after: &str) -> String {
+		self.record_version(path, after, None, Some(before), true)
+	}
+
+	/// Record content with a restricted seen set until its output is delivered.
+	pub fn record_bounded(&self, path: &Location, text: &str) -> String {
+		self.record_version(path, text, None, None, true)
 	}
 
 	/// `parent` names the text `text` was derived from; `None` takes the
@@ -308,6 +320,7 @@ impl EditStore {
 		text: &str,
 		seen_lines: Option<&[u32]>,
 		parent: Option<&str>,
+		bounded: bool,
 	) -> String {
 		let hash = file_hash(text);
 		// Diffed outside the lock: the version change may span a large file.
@@ -342,7 +355,8 @@ impl EditStore {
 					path:       path.to_owned(),
 					text:       Arc::from(text),
 					hash:       hash.clone(),
-					seen_lines: None,
+					seen_lines: bounded.then(|| Arc::new(BTreeSet::new())),
+					restricted_empty: bounded,
 				},
 				carried:  Vec::new(),
 			});
@@ -370,7 +384,7 @@ impl EditStore {
 	/// `text` keeps at the same number with the same content, filtered by what
 	/// the parent displayed.
 	fn carried_from_parent(&self, path: &Location, text: &str, parent: Option<&str>) -> Vec<u32> {
-		let (head, parent_seen) = {
+		let (head, parent_seen, restricted_empty) = {
 			let state = self.inner.lock();
 			// A closed store keeps nothing: skip the diff.
 			if state.closed {
@@ -381,21 +395,21 @@ impl EditStore {
 				.get(path)
 				.map_or(&[][..], |history| history.versions.as_slice());
 			match parent {
-				Some(before) => (
-					None,
-					versions
-						.iter()
-						.find(|version| &*version.snapshot.text == before)
-						.and_then(|version| version.snapshot.seen_lines.clone()),
-				),
+				Some(before) => {
+					let version = versions.iter().find(|version| &*version.snapshot.text == before);
+					(None, version.and_then(|version| version.snapshot.seen_lines.clone()),
+						version.is_some_and(|version| version.snapshot.restricted_empty))
+				},
 				None => match versions.first() {
-					Some(version) => {
-						(Some(version.snapshot.text.clone()), version.snapshot.seen_lines.clone())
-					},
+					Some(version) => (
+						Some(version.snapshot.text.clone()), version.snapshot.seen_lines.clone(),
+						version.snapshot.restricted_empty,
+					),
 					None => return Vec::new(),
 				},
 			}
 		};
+		if restricted_empty { return Vec::new(); }
 		let Some(parent) = parent.or(head.as_deref()) else {
 			return Vec::new();
 		};
@@ -696,13 +710,14 @@ fn merge_seen(stored: &mut StoredSnapshot, lines: Option<impl IntoIterator<Item 
 		.snapshot
 		.seen_lines
 		.as_ref()
-		.is_some_and(|seen| seen.is_empty())
+		.is_some_and(|seen| seen.is_empty() && !stored.snapshot.restricted_empty)
 	{
 		return;
 	}
 	// Copies the set only while a lookup still holds the previous version.
 	let seen = Arc::make_mut(stored.snapshot.seen_lines.get_or_insert_default());
 	seen.extend(lines);
+	stored.snapshot.restricted_empty = seen.is_empty() && stored.snapshot.restricted_empty;
 	if !seen.is_empty() {
 		seen.extend(std::mem::take(&mut stored.carried));
 	}
@@ -716,7 +731,10 @@ fn carry_into(stored: &mut StoredSnapshot, carried: Vec<u32>) {
 		return;
 	}
 	match stored.snapshot.seen_lines.as_mut() {
-		Some(seen) if !seen.is_empty() => Arc::make_mut(seen).extend(carried),
+		Some(seen) if !seen.is_empty() || stored.snapshot.restricted_empty => {
+			Arc::make_mut(seen).extend(carried);
+			stored.snapshot.restricted_empty = false;
+		},
 		Some(_) => {},
 		None => {
 			stored.carried.extend(carried);

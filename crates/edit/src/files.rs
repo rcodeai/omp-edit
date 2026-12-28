@@ -230,7 +230,9 @@ impl FileCache {
 	}
 
 	fn read_resolved(&mut self, resolved: &Resolved) -> EditResult<Option<Arc<FileRead>>> {
-		let Location::Disk(path) = &resolved.location;
+		let Location::Disk(path) = &resolved.location else {
+			return Err(EditError::apply("Virtual locations require a host file source"));
+		};
 		let Some(current) = stamp(path) else {
 			return Ok(None);
 		};
@@ -334,6 +336,7 @@ impl FileSource for FileCache {
 	fn exists(&mut self, location: &Location) -> bool {
 		match location {
 			Location::Disk(path) => stamp(path).is_some(),
+			Location::Virtual(_) => false,
 		}
 	}
 

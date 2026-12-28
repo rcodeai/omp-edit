@@ -18,15 +18,18 @@ pub mod syntax;
 pub mod tokenizer;
 pub mod types;
 
+use std::sync::{Arc, Mutex};
+
 use self::{
 	format::is_snapshot_tag,
 	input::{Patch, SplitOptions},
 	types::FileOp,
 };
 use crate::{
-	engine::{EditMode, FileOpIntent, Inspection, ModeEngine, PreviewFile, StagedFile},
+	engine::{EditMode, EditUnit, FileOpIntent, Inspection, ModeEngine, PreviewFile, StagedFile},
 	error::EditError,
 	files::FileSource,
+	path_policy::PathPolicy,
 	scan,
 	store::EditStore,
 	stream_json::ArgSnapshot,
@@ -41,6 +44,42 @@ pub struct HashlineEngine {
 impl ModeEngine for HashlineEngine {
 	fn mode(&self) -> EditMode {
 		EditMode::Hashline
+	}
+
+	fn plan<'a>(
+		&'a self,
+		args: &ArgSnapshot,
+		_policy: &PathPolicy,
+	) -> Result<Vec<EditUnit<'a>>, EditError> {
+		let input = args.input.as_deref().unwrap_or_default();
+		let patch = Patch::parse(input, &SplitOptions { cwd: None, path: None })?;
+		if patch.sections.is_empty() {
+			return Err(EditError::parse("No hashline sections found in input."));
+		}
+		let input: Arc<str> = Arc::from(input);
+		let clipboard = Arc::new(Mutex::new(None));
+		Ok(patch.sections.into_iter().map(|section| {
+			let path = section.path.clone();
+			let move_to = match section.file_op() {
+				Ok(Some(FileOp::Move { dest })) => Some(dest.clone()),
+				_ => None,
+			};
+			let patch = Mutex::new(Patch { sections: vec![section] });
+			let input = Arc::clone(&input);
+			let staging_clipboard = Arc::clone(&clipboard);
+			let settled_clipboard = Arc::clone(&clipboard);
+			EditUnit::new(path, move_to, move |files, store| {
+				let current = staging_clipboard.lock().unwrap().clone()
+					.unwrap_or_else(|| store.start_clipboard_batch());
+				patcher::stage_patch_with_clipboard(
+					&patch.lock().unwrap(), &input, self.enforce_seen_lines, self.max_columns, files, store, current,
+				)
+			}).with_settlement(move |confirmed| {
+				if let Some(next) = confirmed.iter().rev().find_map(|file| file.clipboard_after.as_ref()) {
+					*settled_clipboard.lock().unwrap() = Some(next.clone());
+				}
+			})
+		}).collect())
 	}
 
 	fn preview(
@@ -108,13 +147,18 @@ fn strip_path_noise(value: &str) -> String {
 		let rest = scan::keyword(scan::space(rest)?, target)?;
 		rest.trim_start().strip_prefix(':')
 	});
-	path.unwrap_or(value).trim().to_owned()
+	let path = path.unwrap_or(value).trim_start();
+	if super::uri_candidate(path) {
+		path.to_owned()
+	} else {
+		path.trim_end().to_owned()
+	}
 }
 
 /// Find bracketed path rows and their full spans in a patch preview.
 fn header_parts(input: &str) -> Vec<(String, usize, usize)> {
 	let mut headers = Vec::new();
-	let mut search = input;
+	let mut search = input.strip_prefix('\u{feff}').unwrap_or(input);
 	while !search.is_empty() {
 		let row = search.trim_start();
 		let (line, next) = row.split_once('\n').unwrap_or((row, ""));
@@ -192,7 +236,8 @@ fn inspect_input(input: &str) -> Inspection {
 
 #[cfg(test)]
 mod tests {
-	use super::inspect_input;
+	use super::{HashlineEngine, inspect_input};
+	use crate::{ModeEngine, PathPolicy, stream_json::ArgSnapshot};
 
 	#[test]
 	fn inspect_extracts_paths_and_added_lines_from_partial_input() {
@@ -200,5 +245,97 @@ mod tests {
 			inspect_input("[*** Update File: src/a.ts#ABCD]\nPUT 1.=1:\n+new\n[src/b.ts]\nCUT 2.=2");
 		assert_eq!(inspected.paths, ["src/a.ts", "src/b.ts"]);
 		assert_eq!(inspected.entries, [("src/a.ts".into(), "new".into())]);
+	}
+
+	#[test]
+	fn plan_preserves_opaque_uri_and_move_destination() {
+		let engine = HashlineEngine { enforce_seen_lines: false, max_columns: 100 };
+		let policy = PathPolicy {
+			cwd: "/workspace".into(),
+			home_dir: "/home".into(),
+			url_schemes: vec![],
+			url_alias_schemes: vec![],
+			plan_writable_roots: vec![],
+			plan_active: false,
+			block_auto_generated: false,
+		};
+		let args = ArgSnapshot {
+			input: Some("\u{feff}[vault://a//../%2F?x#part  #ABCD]\nMV vault://b//%23?z \n".into()),
+			complete: true,
+			..ArgSnapshot::default()
+		};
+		let units = engine.plan(&args, &policy).unwrap();
+		assert_eq!(units[0].path, "vault://a//../%2F?x#part  ");
+		assert_eq!(units[0].move_to.as_deref(), Some("vault://b//%23?z "));
+	}
+
+	#[test]
+	fn plan_keeps_absolute_paths_authored_even_under_root() {
+		let engine = HashlineEngine { enforce_seen_lines: false, max_columns: 100 };
+		let policy = PathPolicy {
+			cwd: "/".into(), home_dir: "/".into(), url_schemes: vec![],
+			url_alias_schemes: vec![], plan_writable_roots: vec![],
+			plan_active: false, block_auto_generated: false,
+		};
+		let args = ArgSnapshot {
+			input: Some("[/tmp/target#ABCD]\nREM\n[vault://other#ABCD]\nREM\n".into()),
+			complete: true,
+			..ArgSnapshot::default()
+		};
+		let units = engine.plan(&args, &policy).unwrap();
+		assert_eq!(units[0].path, "/tmp/target");
+		assert_eq!(units[1].path, "vault://other");
+	}
+
+	#[test]
+	fn drive_targets_keep_disk_whitespace_rules() {
+		let engine = HashlineEngine { enforce_seen_lines: false, max_columns: 100 };
+		let policy = PathPolicy {
+			cwd: "/".into(), home_dir: "/".into(), url_schemes: vec![],
+			url_alias_schemes: vec![], plan_writable_roots: vec![],
+			plan_active: false, block_auto_generated: false,
+		};
+		let args = ArgSnapshot {
+			input: Some("[C://source  #ABCD]\nMV C://target  \n".into()),
+			complete: true,
+			..ArgSnapshot::default()
+		};
+		let units = engine.plan(&args, &policy).unwrap();
+		assert_eq!(units[0].path, "C://source");
+		assert_eq!(units[0].move_to.as_deref(), Some("C://target"));
+	}
+
+	#[test]
+	fn clipboard_moves_between_confirmed_units_only() {
+		use crate::{Location, files::FileCache, store::EditStore};
+
+		let root = tempfile::tempdir().unwrap();
+		std::fs::write(root.path().join("a"), "one\ntwo\n").unwrap();
+		std::fs::write(root.path().join("b"), "other\n").unwrap();
+		let policy = PathPolicy {
+			cwd: root.path().to_owned(),
+			home_dir: root.path().to_owned(),
+			url_schemes: vec![],
+			url_alias_schemes: vec![],
+			plan_writable_roots: vec![],
+			plan_active: false,
+			block_auto_generated: false,
+		};
+		let store = EditStore::new();
+		let a = store.record(&Location::Disk(std::fs::canonicalize(root.path().join("a")).unwrap()), "one\ntwo\n", None);
+		let b = store.record(&Location::Disk(std::fs::canonicalize(root.path().join("b")).unwrap()), "other\n", None);
+		let args = ArgSnapshot {
+			input: Some(format!("[a#{a}]\nCUT 1\n[b#{b}]\nPUT >$\n")),
+			complete: true,
+			..ArgSnapshot::default()
+		};
+		let engine = HashlineEngine { enforce_seen_lines: false, max_columns: 100 };
+		let units = engine.plan(&args, &policy).unwrap();
+		let mut files = FileCache::new(policy);
+		let cut = units[0].stage(&mut files, &store).unwrap();
+		assert!(units[1].stage(&mut files, &store).is_err());
+		units[0].settle(&cut);
+		let pasted = units[1].stage(&mut files, &store).unwrap();
+		assert_eq!(pasted[0].after, "other\none\n");
 	}
 }

@@ -536,12 +536,13 @@ fn format_file_text(file: &StagedFile, header: &str) -> String {
 		let moved = file.move_to.as_ref().map(|m| {
 			// DEST resolves from cwd, not from the source's directory: name a
 			// move out of that directory absolutely so it cannot be misread.
-			let Location::Disk(source) = &file.location;
-			let Location::Disk(destination) = &m.location;
-			if source.parent() == destination.parent() {
-				format!("Moved to {}", m.display)
-			} else {
-				format!("Moved to {}", m.location.display())
+			match (&file.location, &m.location) {
+				(Location::Disk(source), Location::Disk(destination))
+					if source.parent() != destination.parent() =>
+				{
+					format!("Moved to {}", m.location.display())
+				},
+				_ => format!("Moved to {}", m.display),
 			}
 		});
 		if let Some(moved) = &moved {

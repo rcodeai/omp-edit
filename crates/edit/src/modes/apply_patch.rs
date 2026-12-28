@@ -10,8 +10,8 @@ use std::{
 use super::patch::{Operation, PatchEngine, PatchInput, stage_patch};
 use crate::{
 	engine::{
-		EditMode, FileOp, FileOpIntent, Inspection, Location, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		EditMode, EditUnit, FileOp, FileOpIntent, Inspection, Location, ModeEngine, PreviewFile,
+		Resolved, StagedFile,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
@@ -29,6 +29,12 @@ const ADD_FILE_MARKER: &str = "*** Add File: ";
 const DELETE_FILE_MARKER: &str = "*** Delete File: ";
 const UPDATE_FILE_MARKER: &str = "*** Update File: ";
 const MOVE_TO_MARKER: &str = "*** Move to: ";
+
+
+fn authored_path(path: &str) -> &str {
+	let path = path.trim_start();
+	if super::uri_candidate(path) { path } else { path.trim_end() }
+}
 
 /// Strips a file or move header accidentally nested in a path.
 fn strip_path_header<'a>(value: &'a str, verbs: &[&str], noun: &str) -> Option<&'a str> {
@@ -81,7 +87,7 @@ fn envelope_paths(mut input: &str) -> impl Iterator<Item = &str> {
 				let (path, rest) = path.split_once('\n').unwrap_or((path, ""));
 				// Any remaining whitespace is also skipped before the next header.
 				input = rest;
-				return Some(path.trim_end());
+				return Some(authored_path(path));
 			}
 			input = line.split_once('\n')?.1;
 		}
@@ -112,6 +118,7 @@ fn parse_error(message: impl Into<String>, line: Option<usize>) -> EditError {
 fn parse_with_options(
 	patch_text: &str,
 	streaming: bool,
+	defer_empty_update: bool,
 ) -> Result<Vec<ApplyPatchEntry>, EditError> {
 	// A payload written on Windows (or by a model emitting `\r\n`) splits on
 	// `\n` into rows that keep a trailing `\r`, which would land in a path
@@ -153,7 +160,8 @@ fn parse_with_options(
 			index += 1;
 			continue;
 		}
-		let first = js_trim(lines[index]);
+		let first = lines[index].trim_start();
+		let first = if envelope_path_start(first).is_some_and(super::uri_candidate) { first } else { js_trim(first) };
 		if let Some(path) = first.strip_prefix(ADD_FILE_MARKER) {
 			index += 1;
 			let mut content = String::new();
@@ -205,7 +213,7 @@ fn parse_with_options(
 				index += 1;
 			}
 			if body_start == index {
-				if streaming || rename.is_some() {
+				if streaming || defer_empty_update || rename.is_some() {
 					output.push(ApplyPatchEntry {
 						path,
 						op: Operation::Update,
@@ -243,12 +251,12 @@ fn parse_with_options(
 
 /// Parse a complete Codex `apply_patch` envelope.
 pub fn parse_apply_patch(patch_text: &str) -> Result<Vec<ApplyPatchEntry>, EditError> {
-	parse_with_options(patch_text, false)
+	parse_with_options(patch_text, false, false)
 }
 
 /// Best-effort parser for a partially streamed envelope.
 pub fn parse_apply_patch_streaming(patch_text: &str) -> Result<Vec<ApplyPatchEntry>, EditError> {
-	parse_with_options(patch_text, true)
+	parse_with_options(patch_text, true, false)
 }
 
 /// Format the Codex A/M/D success summary.
@@ -651,6 +659,46 @@ impl ModeEngine for ApplyPatchEngine {
 		}
 	}
 
+	fn plan<'a>(
+		&'a self,
+		args: &ArgSnapshot,
+		_policy: &PathPolicy,
+	) -> Result<Vec<EditUnit<'a>>, EditError> {
+		let input = args.input.as_deref().ok_or_else(|| {
+			EditError::parse("The first line of the patch must be '*** Begin Patch'")
+		})?;
+		let entries = parse_with_options(input, false, true)?;
+		if entries.is_empty() {
+			return Err(EditError::apply("No files were modified."));
+		}
+		let mut units = Vec::new();
+		let mut entries = entries.into_iter().peekable();
+		while let Some(entry) = entries.next() {
+			let path = entry.path.clone();
+			let move_to = entry.rename.clone();
+			let mut group = vec![entry];
+			if move_to.is_none() {
+				while entries.peek().is_some_and(|next| next.path == path && next.rename.is_none()) {
+					group.push(entries.next().unwrap());
+				}
+			}
+			units.push(EditUnit::new(path, move_to, move |files, _store| {
+				if let Some(entry) = group.iter().find(|entry| {
+					entry.op == Operation::Update
+						&& entry.rename.is_none()
+						&& entry.diff.as_deref() == Some("")
+				}) {
+					return Err(parse_error(
+						format!("Update file hunk for path '{}' is empty", entry.path),
+						None,
+					));
+				}
+				stage_entries(&group, files, self.allow_fuzzy, self.fuzzy_threshold)
+			}));
+		}
+		Ok(units)
+	}
+
 	fn stage(
 		&self,
 		args: &ArgSnapshot,
@@ -676,6 +724,22 @@ impl ModeEngine for ApplyPatchEngine {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn virtual_paths_keep_trailing_whitespace() {
+		let patch = "*** Begin Patch\n*** Update File: mem://key  \n*** Move to: mem://next \n@@\n-old\n+new\n*** End Patch";
+		let entries = parse_apply_patch(patch).unwrap();
+		assert_eq!(entries[0].path, "mem://key  ");
+		assert_eq!(entries[0].rename.as_deref(), Some("mem://next "));
+		assert_eq!(inspect_entries(patch).0, ["mem://key  "]);
+	}
+
+	#[test]
+	fn drive_paths_keep_disk_header_trimming() {
+		let patch = "*** Begin Patch\n*** Add File: C://folder/file  \n+x\n*** End Patch";
+		assert_eq!(parse_apply_patch(patch).unwrap()[0].path, "C://folder/file");
+		assert_eq!(inspect_entries(patch).0, ["C://folder/file"]);
+	}
 
 	#[test]
 	fn parses_heredoc_wrapper() {

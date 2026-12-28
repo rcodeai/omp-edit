@@ -2130,6 +2130,26 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn plan_includes_rename_on_non_update_entry() {
+		let policy = crate::PathPolicy {
+			cwd: ".".into(), home_dir: ".".into(), url_schemes: vec![],
+			url_alias_schemes: vec![], plan_writable_roots: vec![],
+			plan_active: false, block_auto_generated: false,
+		};
+		let args = ArgSnapshot {
+			path: Some("disk.txt".into()),
+			edits: vec![EditEntry {
+				op: Some("delete".into()), rename: Some("file:///tmp/target".into()),
+				..EditEntry::default()
+			}],
+			has_edits: true, complete: true, ..ArgSnapshot::default()
+		};
+		let engine = crate::modes::engine_for(EditMode::Patch, false, 0.0, false, 0);
+		let plan = engine.plan(&args, &policy).unwrap();
+		assert_eq!(plan[0].destinations, ["file:///tmp/target"]);
+	}
+
+	#[test]
 	fn inspect_digest_strips_create_prefixes() {
 		let inspect = |diff: &str| {
 			let args = ArgSnapshot {

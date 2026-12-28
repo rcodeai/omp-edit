@@ -546,10 +546,11 @@ fn assert_seen_lines(
 			unverified_wide_lines_message(section.path.as_str(), &wide),
 		));
 	};
+	let restricted_empty = snapshot.restricted_empty;
 	let Some(seen) = snapshot.seen_lines else {
 		return Ok(());
 	};
-	if seen.is_empty() {
+	if seen.is_empty() && !restricted_empty {
 		return Ok(());
 	}
 	let guarded = guarded_lines(section, blocks)?;
@@ -702,7 +703,7 @@ fn record_reply_provenance(
 ) -> String {
 	let restricted = store
 		.by_content(canonical, text)
-		.is_none_or(|snapshot| snapshot.seen_lines.is_some_and(|seen| !seen.is_empty()));
+		.is_none_or(|snapshot| snapshot.restricted_empty || snapshot.seen_lines.is_some_and(|seen| !seen.is_empty()));
 	if !restricted {
 		return store.record(canonical, text, None);
 	}
@@ -872,7 +873,9 @@ pub(crate) fn recover_target(
 	files: &mut dyn FileSource,
 	store: &EditStore,
 ) -> Result<Option<(PatchSection, Resolved)>, EditError> {
-	let Location::Disk(initial_path) = &initial.location;
+	let Location::Disk(initial_path) = &initial.location else {
+		return Ok(None);
+	};
 	if files.exists(&initial.location) {
 		return Ok(None);
 	}
@@ -883,7 +886,10 @@ pub(crate) fn recover_target(
 	let mut candidates = store
 		.paths_with_hash(tag)
 		.into_iter()
-		.map(|Location::Disk(path)| path)
+		.filter_map(|location| match location {
+			Location::Disk(path) => Some(path),
+			Location::Virtual(_) => None,
+		})
 		.filter(|path| path.file_name() == authored_name && path != initial_path)
 		.collect::<Vec<_>>();
 	candidates.sort();
@@ -952,8 +958,21 @@ pub fn stage_patch(
 	files: &mut dyn FileSource,
 	store: &EditStore,
 ) -> Result<Vec<StagedFile>, EditError> {
+	let clipboard = store.start_clipboard_batch();
+	stage_patch_with_clipboard(patch, raw_input, enforce_seen_lines, max_columns, files, store, clipboard)
+}
+
+pub(crate) fn stage_patch_with_clipboard(
+	patch: &Patch,
+	raw_input: &str,
+	enforce_seen_lines: bool,
+	max_columns: usize,
+	files: &mut dyn FileSource,
+	store: &EditStore,
+	mut clipboard: Clipboard,
+) -> Result<Vec<StagedFile>, EditError> {
 	let seen_line_guard = enforce_seen_lines.then_some(max_columns);
-	let mut clipboard = store.start_clipboard_batch();
+	
 	let mut staged = Vec::with_capacity(patch.sections.len());
 	let mut canonical_paths = HashMap::<Location, String>::new();
 	let mut replies = Vec::new();
